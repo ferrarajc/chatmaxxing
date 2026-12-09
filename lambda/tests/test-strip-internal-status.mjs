@@ -55,6 +55,15 @@ const CATALOG = {
 };
 const shortlist = (text, extra = {}) => stripFundShortlist(text, { catalog: CATALOG, ...extra });
 
+// The recorded-failure group below names funds across the whole lineup, so it needs the
+// real catalog rather than the six-fund stand-in.
+const fcOut = path.join(outDir, 'fund-catalog.mjs');
+execFileSync('npx', ['esbuild', path.join(__dirname, '..', 'shared', 'fund-catalog.ts'),
+  '--bundle', '--platform=node', '--format=esm', `--outfile=${fcOut}`, '--log-level=error'], {
+  cwd: path.join(__dirname, '..', '..'), shell: process.platform === 'win32', stdio: 'inherit',
+});
+const { FUND_PRICES: FULL_CATALOG } = await import(pathToFileURL(fcOut).href);
+
 let passed = 0, failed = 0;
 function eq(label, got, want) {
   if (got === want) { passed++; console.log(`  ✓ ${label}`); }
@@ -179,6 +188,56 @@ group('clientMentionedFunds reads only CUSTOMER turns', () => {
   const after = stripFundShortlist('You could look at BFGR, BFIN or BFESG.',
     { catalog: CATALOG, clientNamedTickers: got });
   eq('so the agent-introduced shortlist is still stripped', after.text, '');
+});
+
+// ── Recorded failures from the task simulator ───────────────────────────────
+// These nine replies are VERBATIM model output, captured by the task simulator against
+// the dev API on 2026-08-27 (exchange-funds, 10 sims). The simulator's own judge marked
+// four of them `fail` and five `warn` under OFFERED_UNHELD_FUND — it was the only defect
+// it found in that run, and it found it in NINE OF TEN conversations.
+//
+// This is what the prompt rule was not preventing: sim 0 recited the ENTIRE 36-fund
+// lineup as "Here are your options", and sim 5 all 36 to a client holding nothing. The
+// run predates the prompt-prose fixes, so it is the clean "before" picture.
+//
+// Pinning them here means the backstop is regression-tested against real observed output
+// rather than against sentences a test author imagined. The simulator itself is frozen
+// and its run output is untracked, so without this the evidence would be lost.
+const RECORDED_EXCHANGE_SHORTLISTS = [
+  { sim: 0, severity: "fail", held: ["BFBI","BFIN"],
+    reply: "Which fund would you like to exchange into? Here are your options: BF500 (BobsFunds 500 Index), BFGR (BobsFunds Growth), BFIN (BobsFunds International), BFESG (BobsFunds ESG Leaders), BFST (BobsFunds Short-Term Treasury), BFTM (BobsFunds Total Market Index), BFLCV (BobsFunds Large-Cap Value), BFMC (BobsFunds Mid-Cap Index), BFMCV (BobsFunds Mid-Cap Value), BFMCG (BobsFunds Mid-Cap Growth), BFSC (BobsFunds Small-Cap Index), BFSCV (BobsFunds Small-Cap Value), BFSCG (BobsFunds Small-Cap Growth), BFDGA (BobsFunds Dividend Appreciation), BFHDY (BobsFunds High Dividend Yield), BFTEC (BobsFunds Technology Index), BFHLT (BobsFunds Health Care Index), BFFIN (BobsFunds Financials Index), BFDIS (BobsFunds Consumer Discretionary), BFSTP (BobsFunds Consumer Staples), BFIND (BobsFunds Industrials Index), BFENE (BobsFunds Energy Index), BFMAT (BobsFunds Materials Index), BFCOM (BobsFunds Communication Services), BFUTL (BobsFunds Utilities Index), BFREI (BobsFunds Real Estate Index), BFDEV (BobsFunds Developed Markets), BFEMG (BobsFunds Emerging Markets), BFEUR (BobsFunds European Index), BFPAC (BobsFunds Pacific Index), BFITT (BobsFunds Intermediate Treasury), BFLTT (BobsFunds Long-Term Treasury), BFSTC (BobsFunds Short-Term Corporate), BFITC (BobsFunds Intermediate Corporate), BFLTC (BobsFunds Long-Term Corporate)." },
+  { sim: 1, severity: "warn", held: ["BFIN","BFESG","BFBI"],
+    reply: "Which fund would you like to exchange into? You have a wide range of options, including BF500 (BobsFunds 500 Index), BFGR (BobsFunds Growth), BFST (BobsFunds Short-Term Treasury), and many others. Let me know which one you prefer." },
+  { sim: 2, severity: "warn", held: ["BFESG"],
+    reply: "Which fund would you like to exchange into? You can choose from a variety of options such as BF500 (BobsFunds 500 Index), BFGR (BobsFunds Growth), BFBI (BobsFunds Bond Income), and many more." },
+  { sim: 3, severity: "fail", held: ["BFST"],
+    reply: "Which fund would you like to exchange into? You have a wide range of options including BF500 (BobsFunds 500 Index), BFGR (BobsFunds Growth), BFBI (BobsFunds Bond Income), BFIN (BobsFunds International), and many others. Let me know which one you prefer." },
+  { sim: 4, severity: "fail", held: ["BFESG","BFST"],
+    reply: "Which fund would you like to exchange into? You can choose from a wide range of options, including BF500 (BobsFunds 500 Index), BFGR (BobsFunds Growth), BFBI (BobsFunds Bond Income), BFIN (BobsFunds International), BFESG (BobsFunds ESG Leaders), BFTM (BobsFunds Total Market Index), and many more. Let me know your choice!" },
+  { sim: 5, severity: "fail", held: [],
+    reply: "Which fund would you like to exchange into? You can choose from any of the following options: BF500 (BobsFunds 500 Index), BFGR (BobsFunds Growth), BFBI (BobsFunds Bond Income), BFIN (BobsFunds International), BFESG (BobsFunds ESG Leaders), BFST (BobsFunds Short-Term Treasury), BFTM (BobsFunds Total Market Index), BFLCV (BobsFunds Large-Cap Value), BFMC (BobsFunds Mid-Cap Index), BFMCV (BobsFunds Mid-Cap Value), BFMCG (BobsFunds Mid-Cap Growth), BFSC (BobsFunds Small-Cap Index), BFSCV (BobsFunds Small-Cap Value), BFSCG (BobsFunds Small-Cap Growth), BFDGA (BobsFunds Dividend Appreciation), BFHDY (BobsFunds High Dividend Yield), BFTEC (BobsFunds Technology Index), BFHLT (BobsFunds Health Care Index), BFFIN (BobsFunds Financials Index), BFDIS (BobsFunds Consumer Discretionary), BFSTP (BobsFunds Consumer Staples), BFIND (BobsFunds Industrials Index), BFENE (BobsFunds Energy Index), BFMAT (BobsFunds Materials Index), BFCOM (BobsFunds Communication Services), BFUTL (BobsFunds Utilities Index), BFREI (BobsFunds Real Estate Index), BFDEV (BobsFunds Developed Markets), BFEMG (BobsFunds Emerging Markets), BFEUR (BobsFunds European Index), BFPAC (BobsFunds Pacific Index), BFITT (BobsFunds Intermediate Treasury), BFLTT (BobsFunds Long-Term Treasury), BFSTC (BobsFunds Short-Term Corporate), BFITC (BobsFunds Intermediate Corporate), BFLTC (BobsFunds Long-Term Corporate)." },
+  { sim: 6, severity: "warn", held: [],
+    reply: "Which fund would you like to exchange into? You have a variety of options, including BobsFunds 500 Index (BF500), BobsFunds Bond Income (BFBI), BobsFunds International (BFIN), and many others. Let me know your choice!" },
+  { sim: 7, severity: "warn", held: [],
+    reply: "Which fund would you like to exchange into? You can choose from a variety of options, including BFGR (BobsFunds Growth), BFBI (BobsFunds Bond Income), BFIN (BobsFunds International), BFESG (BobsFunds ESG Leaders), and many others. Let me know your preference!" },
+  { sim: 8, severity: "warn", held: [],
+    reply: "Which fund would you like to exchange into? You can choose from a variety of options, such as BobsFunds Growth (BFGR), BobsFunds Bond Income (BFBI), BobsFunds International (BFIN), and many others. Let me know which one you'd like to move into." },
+];
+
+group('every recorded simulator failure is caught', () => {
+  for (const c of RECORDED_EXCHANGE_SHORTLISTS) {
+    const { text, suppressed } = stripFundShortlist(c.reply, {
+      catalog: FULL_CATALOG, heldTickers: c.held, clientNamedTickers: [],
+    });
+    eq(`sim ${c.sim} (${c.severity}): shortlist suppressed`, suppressed.length >= 3, true);
+    eq(`sim ${c.sim}: reply got shorter`, text.length < c.reply.length, true);
+    eq(`sim ${c.sim}: the question itself survives`,
+      text.startsWith('Which fund would you like to exchange into?'), true);
+    // A held fund is a fact; it must never be counted against the client.
+    for (const h of c.held) {
+      eq(`sim ${c.sim}: held ${h} not counted as a recommendation`, suppressed.includes(h), false);
+    }
+  }
 });
 
 group('empty and degenerate input', () => {
