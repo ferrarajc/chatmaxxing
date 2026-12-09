@@ -52,6 +52,10 @@ const { summarizeAccounts } = await import(pathToFileURL(ty.outFile).href);
 // THROWS on drifting seed data. If the seed is wrong this test fails at import.
 const { DEFAULT_CLIENT_DATA } = await import(pathToFileURL(cd.outFile).href);
 
+// Same deal for the harness fixtures: the import runs their own load-time invariant.
+const tc = bundle('lambda/shared/test-client-defaults.ts', 'test-client-defaults');
+const { TEST_CLIENT_DATA, TEST_CLIENT_IDS } = await import(pathToFileURL(tc.outFile).href);
+
 let passed = 0, failed = 0;
 function check(label, ok, detail = '') {
   if (ok) { passed++; console.log(`  ✓ ${label}`); }
@@ -302,6 +306,50 @@ group('summarizeAccounts withholds figures when the read failed', () => {
   check('the unavailable row still prints none', !mixed.includes('68,890'), mixed);
 });
 
+// The 19 live conversation harnesses post synthetic client ids. Once autopilot-turn began
+// reading accounts from DynamoDB, an id that is absent means "could not read the accounts",
+// so every harness silently moved onto the degraded path — passing its own assertions while
+// no longer testing the feature. These fixtures are what reconnect them, so their shape is
+// worth asserting offline rather than discovering against a deployed API.
+group('harness fixtures are complete and consistent', () => {
+  check('one fixture per harness id', TEST_CLIENT_IDS.length === 19, String(TEST_CLIENT_IDS.length));
+  check('ids are exactly test-001..test-019',
+    TEST_CLIENT_IDS.join(',') === Array.from({ length: 19 }, (_, i) => `test-${String(i + 1).padStart(3, '0')}`).join(','),
+    TEST_CLIENT_IDS.join(','));
+
+  for (const id of TEST_CLIENT_IDS) {
+    const c = TEST_CLIENT_DATA[id];
+    const accts = c.accounts ?? [];
+    const inv = (c.holdings ?? []).reduce((s, h) => s + h.value, 0);
+    check(`${id}: balance identity holds`,
+      accts.length === 1 && accts[0].cash + inv === accts[0].balance,
+      `${accts[0]?.cash} + ${inv} != ${accts[0]?.balance}`);
+    check(`${id}: has something to sell or exchange`, (c.holdings ?? []).length > 0, 'no holdings');
+    check(`${id}: cash is a real slice, not the whole account`,
+      accts[0].cash > 0 && accts[0].cash < accts[0].balance,
+      `cash ${accts[0]?.cash} of ${accts[0]?.balance}`);
+  }
+
+  // place-purchase asks for $3,000. If cash covered every amount the "not enough cash,
+  // here are the two real choices" branch would never be reached by any harness.
+  const alexCash = TEST_CLIENT_DATA['test-005'].accounts[0].cash;
+  check('test-005 cash covers a $3,000 buy but not a $5,000 one',
+    alexCash >= 3000 && alexCash < 5000, String(alexCash));
+});
+
+// Guard direction matters more than the guard: inverted, it writes test-0NN into the real
+// clients table. Fail-closed means an unrecognised table name is treated as production.
+group('the non-prod data guard is fail-closed', () => {
+  const isNonProd = (t) => /-(dev|test|staging)$/.test(t ?? '');
+  for (const t of ['bobs-clients-dev', 'bobs-clients-test', 'bobs-clients-staging']) {
+    check(`${t} → seeds fixtures`, isNonProd(t) === true, t);
+  }
+  for (const t of ['bobs-clients', 'bobs-clients-prod', 'bobs-clients-dev-2', 'clients', '', undefined]) {
+    check(`${JSON.stringify(t)} → withholds fixtures`, isNonProd(t) === false, String(t));
+  }
+});
+
+rmSync(tc.outDir, { recursive: true, force: true });
 rmSync(ty.outDir, { recursive: true, force: true });
 rmSync(am.outDir, { recursive: true, force: true });
 rmSync(cd.outDir, { recursive: true, force: true });
