@@ -923,17 +923,29 @@ const PLACE_PURCHASE_PROMPT = (profile: ClientProfile, holdings: HoldingRow[], a
   // The server states the cash facts; the model never derives them. Three live chats
   // proved it cannot: it quoted a holding's value as cash, then a figure from this
   // prompt's own examples, then recited the balance identity inside out.
-  const cashBlock = describeCashAvailability(profile.accounts, holdings, accountsAreLive);
+  // Empty when the read failed: the identical UNAVAILABLE block is already appended
+  // globally as `staleAccountsWarning`, and this expert was receiving it twice.
+  const cashBlock = accountsAreLive
+    ? describeCashAvailability(profile.accounts, holdings, true)
+    : '';
   const taxableAccounts = profile.accounts.filter(a => /taxable/i.test(a.type));
   const heldForBasis = formatHoldings(holdings, profile.accounts);
+  // Its OWN block. This list used to live inside costBasisSection, which is swapped for a
+  // short "do not ask" variant when the client holds no taxable account -- so for such a
+  // client the positions vanished while the FUND step above still said "listed under COST
+  // BASIS METHOD below". All four demo personas hold a taxable account, so nothing hit it.
+  const positionsSection = `CURRENT POSITIONS — what they already hold. These are INVESTED
+  balances, NOT cash, and this is the list to answer "what am I holding?" from:
+${heldForBasis || '  (nothing on file — treat any purchase as opening a new position)'}
+
+`;
   const costBasisSection = taxableAccounts.length > 0
     ? `COST BASIS METHOD -- required ONLY when BOTH of these are true:
     (a) the account being purchased into is a TAXABLE account
         (this client's taxable accounts: ${taxableAccounts.map(a => `${a.type} (${a.id})`).join(', ')}), AND
     (b) this purchase OPENS a position -- they do NOT already hold that fund in that account.
 
-  Their current positions, for deciding (b) -- these are INVESTED balances, NOT cash:
-${heldForBasis || '  (nothing on file -- treat any purchase as opening a new position)'}
+  Use CURRENT POSITIONS above to decide (b).
 
   When both are true, ask which method they want, offering exactly these three:
     - Average cost -- averages the price of all shares in the fund (Bob's default for mutual funds)
@@ -974,7 +986,7 @@ ${accountSection}FUND — which fund to buy. Ask; do NOT recite or sample the li
   1. ASSUME THEY KNOW WHICH FUND THEY WANT. That is the ordinary case. Ask which one, and
      take the ticker or the name they give you.
   2. If they ask what they already hold, answer from their real positions (listed under
-     COST BASIS METHOD below). They may hold nothing in that account -- say so plainly and
+     CURRENT POSITIONS below). They may hold nothing in that account -- say so plainly and
      go back to (1).
   3. ONLY if they say they don't know which fund they want, point them at
      [Fund Research](/research): they can compare the full lineup there, or name any fund
@@ -1017,7 +1029,7 @@ ${cashBlock}
   Do NOT propose a cash-funded purchase larger than the available cash. It will be
   rejected when the agent submits it, and the client will have been told otherwise.
 
-${costBasisSection}
+${positionsSection}${costBasisSection}
 ════════════════════════════════════
 HOW TO HANDLE THIS CONVERSATION
 ════════════════════════════════════
@@ -2697,9 +2709,19 @@ export const handler = async (
     // `recentChatHistory` exist only in the posted profile and are not in DynamoDB.
     const liveAccounts = await fetchAccounts(postedProfile.clientId);
     const accountsAreLive = liveAccounts !== null;
+    // On failure the posted figures are kept ONLY for their shape — type and id, so an
+    // expert can still ask which account to use. Every balance is marked unavailable so
+    // `summarizeAccounts` emits no number: the prose below ALSO says not to state one, but
+    // prose is the thing that failed three times in this area, so it is the backstop here
+    // and not the mechanism.
     const profile: ClientProfile = liveAccounts
       ? { ...postedProfile, accounts: liveAccounts.accounts, totalBalance: portfolioTotal(liveAccounts.accounts) }
-      : postedProfile;
+      : {
+          ...postedProfile,
+          accounts: (postedProfile.accounts ?? []).map(a => ({
+            type: a.type, id: a.id, balance: a.balance, figuresUnavailable: true as const,
+          })),
+        };
 
     // Empty string on the happy path, so a successful read changes nothing about the 19
     // prompts. On failure every expert is told to state no figures at all — including

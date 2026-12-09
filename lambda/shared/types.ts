@@ -72,6 +72,12 @@ export interface Account {
   cash?: number;
   id: string;
   change?: number;
+  /** Set when the live account read FAILED and these figures are the posted profile's,
+   *  i.e. possibly frozen at seed time. Renderers must print no figure at all for such an
+   *  account. This is a structural guard, not advice: the lesson of this whole area is that
+   *  a number placed in a prompt gets recited no matter what the surrounding prose says, so
+   *  the number is withheld rather than annotated. */
+  figuresUnavailable?: boolean;
 }
 
 export interface HistoryEntry {
@@ -197,6 +203,9 @@ export function matchResources(text: string): Resource[] {
  */
 export function summarizeAccounts(accounts: Account[]): string {
   return accounts.map(a => {
+    // The figures could not be read this turn. Name the account so the expert can still
+    // ask which one to use, but emit NO number — there is nothing here to recite.
+    if (a.figuresUnavailable) return `${a.type} (${a.id}): balance unavailable this turn`;
     const hasCash = typeof a.cash === 'number' && Number.isFinite(a.cash);
     const cashPart = hasCash ? ` total incl. $${(a.cash as number).toLocaleString()} cash` : ' total';
     return `${a.type} (${a.id}): $${a.balance.toLocaleString()}${cashPart}`;

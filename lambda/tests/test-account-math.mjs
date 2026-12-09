@@ -278,6 +278,30 @@ group('summarizeAccounts never emits a nounless dollar figure', () => {
   }
 });
 
+// When the live account read fails, the posted profile's figures are the ones that may be
+// frozen at seed time. The prompt ALSO tells every expert to state no figure — but prose is
+// precisely what failed three times here, so the renderer must be incapable of printing one.
+group('summarizeAccounts withholds figures when the read failed', () => {
+  const stale = summarizeAccounts([
+    { id: 'acc-001', type: 'Roth IRA', balance: 45230, cash: 1200, figuresUnavailable: true },
+    { id: 'acc-003', type: 'Taxable Account', balance: 68890, figuresUnavailable: true },
+  ]);
+  check('emits no dollar sign at all', !stale.includes('$'), stale);
+  check('leaks neither the balance nor the cash digits', !/45,?230|68,?890|1,?200/.test(stale), stale);
+  check('still names each account so an expert can ask which to use',
+    stale.includes('Roth IRA (acc-001)') && stale.includes('Taxable Account (acc-003)'), stale);
+  check('says the figure is unavailable rather than implying zero',
+    !/\b0\b|zero|no cash|\$0/i.test(stale) && /unavailable/i.test(stale), stale);
+
+  // The flag is per-account, so a mixed array must not suppress the good rows.
+  const mixed = summarizeAccounts([
+    { id: 'acc-001', type: 'Roth IRA', balance: 45230, cash: 1200 },
+    { id: 'acc-003', type: 'Taxable Account', balance: 68890, figuresUnavailable: true },
+  ]);
+  check('a live row keeps its figures', mixed.includes('$45,230 total incl. $1,200 cash'), mixed);
+  check('the unavailable row still prints none', !mixed.includes('68,890'), mixed);
+});
+
 rmSync(ty.outDir, { recursive: true, force: true });
 rmSync(am.outDir, { recursive: true, force: true });
 rmSync(cd.outDir, { recursive: true, force: true });
