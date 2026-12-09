@@ -2,7 +2,7 @@ import { APIGatewayProxyEventV2, APIGatewayProxyResultV2 } from 'aws-lambda';
 import { invokeNovaMicro, invokeWithTools, parseJsonFromBedrock } from '../shared/bedrock-client';
 import { ALL_CLIENT_TOOLS, createToolExecutor } from '../shared/client-tools';
 import { isAdviceRequest } from '../shared/advice-guard';
-import { stripInternalStatus } from '../shared/reply-hygiene';
+import { stripInternalStatus, stripFundShortlist, clientMentionedFunds } from '../shared/reply-hygiene';
 import {
   Account,
   ChatMessage,
@@ -15,7 +15,7 @@ import {
 } from '../shared/types';
 import { TASKS, matchTaskByIntent, filterFields } from '../shared/tasks';
 import { recomputeAccounts, portfolioTotal, describeCashAvailability } from '../shared/account-math';
-import { FUND_PICKLIST } from '../shared/fund-catalog';
+import { FUND_PICKLIST, FUND_PRICES } from '../shared/fund-catalog';
 import { fromZonedTime } from 'date-fns-tz';
 import { GetCommand } from '@aws-sdk/lib-dynamodb';
 import { docClient } from '../shared/dynamo-client';
@@ -2803,6 +2803,26 @@ export const handler = async (
         });
       }
 
+      // One shortlist rule for both expert parse sites below. The carve-outs ARE the
+      // definition of a shortlist (see shared/reply-hygiene.ts): funds the client holds
+      // or raised themselves are facts the expert should state freely.
+      const shortlistCtx = {
+        catalog: FUND_PRICES,
+        heldTickers: (liveAccounts?.holdings ?? []).map(h => h.ticker),
+        clientNamedTickers: clientMentionedFunds(transcript, FUND_PRICES),
+      };
+      const hygiene = (text: string, exitMessage?: string | null): string => {
+        const stripped = stripInternalStatus(text, exitMessage);
+        const { text: clean, suppressed } = stripFundShortlist(stripped, shortlistCtx);
+        if (suppressed.length) {
+          console.warn(JSON.stringify({
+            event: 'fund_shortlist_suppressed', fn: 'autopilot-turn',
+            clientId: postedProfile.clientId, taskId: activeTaskId, tickers: suppressed,
+          }));
+        }
+        return clean;
+      };
+
       // activeTaskId is resolved above, before the advice guard — see the comment there.
       if (activeTaskId) {
         // Phase 2: LLM expert owns the entire task conversation
@@ -2857,7 +2877,7 @@ export const handler = async (
           // writes nothing at all (observed — an exit-shaped turn with no response and no
           // proposedAction), or it writes ONLY internal status and stripping empties it.
           // Both end here, so the fallback is unconditional.
-          taskResponse = stripInternalStatus(parsed.response ?? '', taskExitMessage)
+          taskResponse = hygiene(parsed.response ?? '', taskExitMessage)
             || "Thanks — I'm getting that set up for you now.";
           taskProposedAction = parsed.proposedAction ?? null;
 
@@ -2947,7 +2967,7 @@ export const handler = async (
 
             p1ShouldExit = parsed.shouldExitAutopilot ?? false;
             p1ExitMessage = parsed.exitMessage ?? null;
-            p1Response = stripInternalStatus(parsed.response ?? '', p1ExitMessage)
+            p1Response = hygiene(parsed.response ?? '', p1ExitMessage)
               || "Thanks — I'm getting that set up for you now.";
             p1ProposedAction = parsed.proposedAction ?? null;
             if (p1ShouldExit && !p1ProposedAction) p1ShouldExit = false;
