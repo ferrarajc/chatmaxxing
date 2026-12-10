@@ -42,11 +42,19 @@ const cd = bundle('lambda/shared/client-defaults.ts', 'client-defaults');
 const {
   holdingValue, investedValue, cashOf, accountBalance,
   recomputeAccounts, portfolioTotal, applyCashDelta, transferValue,
+  describeCashAvailability,
 } = await import(pathToFileURL(am.outFile).href);
+
+const ty = bundle('lambda/shared/types.ts', 'types');
+const { summarizeAccounts } = await import(pathToFileURL(ty.outFile).href);
 
 // Importing this at all exercises the load-time invariant in client-defaults.ts, which
 // THROWS on drifting seed data. If the seed is wrong this test fails at import.
 const { DEFAULT_CLIENT_DATA } = await import(pathToFileURL(cd.outFile).href);
+
+// Same deal for the harness fixtures: the import runs their own load-time invariant.
+const tc = bundle('lambda/shared/test-client-defaults.ts', 'test-client-defaults');
+const { TEST_CLIENT_DATA, TEST_CLIENT_IDS } = await import(pathToFileURL(tc.outFile).href);
 
 let passed = 0, failed = 0;
 function check(label, ok, detail = '') {
@@ -226,6 +234,123 @@ group('Jordan acc-302 renders exactly $4,800 / $3,923 / $877', () => {
   check('Jordan is they/them', jordan?.pronouns === 'they/them', String(jordan?.pronouns));
 });
 
+// ── The authoritative cash statement injected into task-expert prompts ──────────
+//
+// Three live chats told a client a wrong cash figure, each by a different route: a fund
+// position's value quoted as cash, a number lifted from a worked example in the prompt,
+// and the balance identity recited inside out ("$67,890 in total, which includes $67,890
+// already invested and no cash available", of an account holding $6,385). The model is
+// no longer asked to derive any of it; these assert what it is handed instead.
+group('describeCashAvailability states the fact and nothing else', () => {
+  const accts = [
+    { id: 'acc-003', type: 'Taxable Account', balance: 68890, cash: 6385 },
+    { id: 'acc-001', type: 'Roth IRA', balance: 45230, cash: 0 },
+  ];
+  const out = describeCashAvailability(accts, [], true);
+
+  check('names the real cash figure', out.includes('$6,385 available in cash'), out.slice(0, 60));
+  check('a zero-cash account says so in words', out.includes('Roth IRA (acc-001) — no cash available.'), out);
+
+  // The complaint that prompted this: balances are irrelevant to "how will you pay".
+  check('never states an account total', !out.includes('68,890') && !out.includes('45,230'), out);
+  check('never states an invested amount', !/invested (?:balance|amount)s? of|\$[\d,]+ (?:already )?invested/i.test(out), out);
+  check('forbids quoting totals', out.includes('Never quote an account total'), out);
+  check('zero-cash branch forbids mentioning balances', out.includes('do NOT mention balances'), out);
+});
+
+group('describeCashAvailability degrades by going silent, not by guessing', () => {
+  const degraded = describeCashAvailability([], [], false);
+  check('flags the read failure', degraded.includes('UNAVAILABLE THIS TURN'), degraded.slice(0, 50));
+  check('forbids stating any figure', degraded.includes('Do NOT state any balance, cash or invested amount'), degraded);
+  // The header line is the stale thing, so it must be disclaimed rather than trusted.
+  check('disclaims the prompt header too', degraded.includes('"Client accounts" line above'), degraded);
+  check('contains no dollar figure at all', !/\$[\d]/.test(degraded), degraded);
+  // "no accounts" and "could not read the accounts" must not collapse together.
+  check('live:true with no accounts also degrades', describeCashAvailability([], [], true).includes('UNAVAILABLE'), '');
+});
+
+// A dollar amount with no noun after it is the shape that started all of this: an expert
+// handed one unlabelled number decided it was cash.
+group('summarizeAccounts never emits a nounless dollar figure', () => {
+  const withCash = summarizeAccounts([{ id: 'acc-003', type: 'Taxable Account', balance: 68890, cash: 6385 }]);
+  const noCash   = summarizeAccounts([{ id: 'acc-003', type: 'Taxable Account', balance: 68890 }]);
+  check('with cash, labels both numbers', withCash === 'Taxable Account (acc-003): $68,890 total incl. $6,385 cash', withCash);
+  check('without cash, still says "total"', noCash === 'Taxable Account (acc-003): $68,890 total', noCash);
+  for (const [label, out] of [['with cash', withCash], ['without cash', noCash]]) {
+    check(`${label}: every $ figure is followed by a noun`,
+      [...out.matchAll(/\$[\d,]+(?!\d)(.{0,7})/g)].every(m => /^\s+(total|cash)/.test(m[1])), out);
+  }
+});
+
+// When the live account read fails, the posted profile's figures are the ones that may be
+// frozen at seed time. The prompt ALSO tells every expert to state no figure — but prose is
+// precisely what failed three times here, so the renderer must be incapable of printing one.
+group('summarizeAccounts withholds figures when the read failed', () => {
+  const stale = summarizeAccounts([
+    { id: 'acc-001', type: 'Roth IRA', balance: 45230, cash: 1200, figuresUnavailable: true },
+    { id: 'acc-003', type: 'Taxable Account', balance: 68890, figuresUnavailable: true },
+  ]);
+  check('emits no dollar sign at all', !stale.includes('$'), stale);
+  check('leaks neither the balance nor the cash digits', !/45,?230|68,?890|1,?200/.test(stale), stale);
+  check('still names each account so an expert can ask which to use',
+    stale.includes('Roth IRA (acc-001)') && stale.includes('Taxable Account (acc-003)'), stale);
+  check('says the figure is unavailable rather than implying zero',
+    !/\b0\b|zero|no cash|\$0/i.test(stale) && /unavailable/i.test(stale), stale);
+
+  // The flag is per-account, so a mixed array must not suppress the good rows.
+  const mixed = summarizeAccounts([
+    { id: 'acc-001', type: 'Roth IRA', balance: 45230, cash: 1200 },
+    { id: 'acc-003', type: 'Taxable Account', balance: 68890, figuresUnavailable: true },
+  ]);
+  check('a live row keeps its figures', mixed.includes('$45,230 total incl. $1,200 cash'), mixed);
+  check('the unavailable row still prints none', !mixed.includes('68,890'), mixed);
+});
+
+// The 19 live conversation harnesses post synthetic client ids. Once autopilot-turn began
+// reading accounts from DynamoDB, an id that is absent means "could not read the accounts",
+// so every harness silently moved onto the degraded path — passing its own assertions while
+// no longer testing the feature. These fixtures are what reconnect them, so their shape is
+// worth asserting offline rather than discovering against a deployed API.
+group('harness fixtures are complete and consistent', () => {
+  check('one fixture per harness id', TEST_CLIENT_IDS.length === 19, String(TEST_CLIENT_IDS.length));
+  check('ids are exactly test-001..test-019',
+    TEST_CLIENT_IDS.join(',') === Array.from({ length: 19 }, (_, i) => `test-${String(i + 1).padStart(3, '0')}`).join(','),
+    TEST_CLIENT_IDS.join(','));
+
+  for (const id of TEST_CLIENT_IDS) {
+    const c = TEST_CLIENT_DATA[id];
+    const accts = c.accounts ?? [];
+    const inv = (c.holdings ?? []).reduce((s, h) => s + h.value, 0);
+    check(`${id}: balance identity holds`,
+      accts.length === 1 && accts[0].cash + inv === accts[0].balance,
+      `${accts[0]?.cash} + ${inv} != ${accts[0]?.balance}`);
+    check(`${id}: has something to sell or exchange`, (c.holdings ?? []).length > 0, 'no holdings');
+    check(`${id}: cash is a real slice, not the whole account`,
+      accts[0].cash > 0 && accts[0].cash < accts[0].balance,
+      `cash ${accts[0]?.cash} of ${accts[0]?.balance}`);
+  }
+
+  // place-purchase asks for $3,000. If cash covered every amount the "not enough cash,
+  // here are the two real choices" branch would never be reached by any harness.
+  const alexCash = TEST_CLIENT_DATA['test-005'].accounts[0].cash;
+  check('test-005 cash covers a $3,000 buy but not a $5,000 one',
+    alexCash >= 3000 && alexCash < 5000, String(alexCash));
+});
+
+// Guard direction matters more than the guard: inverted, it writes test-0NN into the real
+// clients table. Fail-closed means an unrecognised table name is treated as production.
+group('the non-prod data guard is fail-closed', () => {
+  const isNonProd = (t) => /-(dev|test|staging)$/.test(t ?? '');
+  for (const t of ['bobs-clients-dev', 'bobs-clients-test', 'bobs-clients-staging']) {
+    check(`${t} → seeds fixtures`, isNonProd(t) === true, t);
+  }
+  for (const t of ['bobs-clients', 'bobs-clients-prod', 'bobs-clients-dev-2', 'clients', '', undefined]) {
+    check(`${JSON.stringify(t)} → withholds fixtures`, isNonProd(t) === false, String(t));
+  }
+});
+
+rmSync(tc.outDir, { recursive: true, force: true });
+rmSync(ty.outDir, { recursive: true, force: true });
 rmSync(am.outDir, { recursive: true, force: true });
 rmSync(cd.outDir, { recursive: true, force: true });
 

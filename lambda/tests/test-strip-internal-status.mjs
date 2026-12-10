@@ -40,7 +40,29 @@ execFileSync('npx', ['esbuild', SRC, '--bundle', '--platform=node', '--format=es
   stdio: 'inherit',
 });
 
-const { stripInternalStatus } = await import(pathToFileURL(outFile).href);
+const { stripInternalStatus, stripFundShortlist, clientMentionedFunds } =
+  await import(pathToFileURL(outFile).href);
+
+// A small stand-in for FUND_PRICES. Using a fixed six keeps the expectations readable;
+// the real catalog is 36 and the function is driven by whatever it is handed.
+const CATALOG = {
+  BF500:  { name: 'BobsFunds 500 Index' },
+  BFGR:   { name: 'BobsFunds Growth' },
+  BFBI:   { name: 'BobsFunds Bond Income' },
+  BFIN:   { name: 'BobsFunds International' },
+  BFESG:  { name: 'BobsFunds ESG' },
+  BFST:   { name: 'BobsFunds Short Term' },
+};
+const shortlist = (text, extra = {}) => stripFundShortlist(text, { catalog: CATALOG, ...extra });
+
+// The recorded-failure group below names funds across the whole lineup, so it needs the
+// real catalog rather than the six-fund stand-in.
+const fcOut = path.join(outDir, 'fund-catalog.mjs');
+execFileSync('npx', ['esbuild', path.join(__dirname, '..', 'shared', 'fund-catalog.ts'),
+  '--bundle', '--platform=node', '--format=esm', `--outfile=${fcOut}`, '--log-level=error'], {
+  cwd: path.join(__dirname, '..', '..'), shell: process.platform === 'win32', stdio: 'inherit',
+});
+const { FUND_PRICES: FULL_CATALOG } = await import(pathToFileURL(fcOut).href);
 
 let passed = 0, failed = 0;
 function eq(label, got, want) {
@@ -95,6 +117,133 @@ group('Edge cases', () => {
   eq('response that is ONLY the internal sentence collapses to empty',
     stripInternalStatus(EXIT, EXIT), '');
   eq('undefined response', stripInternalStatus(undefined, EXIT), '');
+});
+
+// ── stripFundShortlist ──────────────────────────────────────────────────────
+// The defect: told at length that FUND_PICKLIST is a lookup table and never a menu,
+// the buy expert offered three funds "to get you started" in a live chat. Same shape
+// as the cash bug — data in the prompt, prose asking the model not to recite it.
+
+group('an unsolicited shortlist is removed', () => {
+  const r = shortlist("Happy to help. You could start with BF500, BFGR, or BFBI. Which appeals?");
+  eq('the offering sentence goes', r.text, 'Happy to help. Which appeals?');
+  eq('reports what it suppressed', r.suppressed.sort().join(','), 'BF500,BFBI,BFGR');
+});
+
+group('three funds named by FULL NAME, not ticker, are caught too', () => {
+  const r = shortlist('Some popular choices are BobsFunds 500 Index, BobsFunds Growth and BobsFunds ESG.');
+  eq('suppressed entirely', r.text, '');
+  eq('all three identified', r.suppressed.length, 3);
+});
+
+// These are the cases that matter most: a deleted sentence that was FINE is its own
+// kind of bad reply, and the carve-outs are the definition of a shortlist, not a
+// softening of it.
+group('facts are never suppressed', () => {
+  const held = { heldTickers: ['BF500', 'BFGR', 'BFBI'] };
+  const holdings = 'You hold BF500, BFGR and BFBI in that account.';
+  eq('funds the client HOLDS survive', shortlist(holdings, held).text, holdings);
+  eq('and nothing is reported suppressed', shortlist(holdings, held).suppressed.length, 0);
+
+  const asked = { clientNamedTickers: ['BF500', 'BFGR', 'BFESG'] };
+  const answer = 'BF500 is 0.04%, BFGR is 0.18%, and BFESG is 0.22%.';
+  eq('funds the CLIENT asked about survive', shortlist(answer, asked).text, answer);
+
+  const recap = 'So that is $5,000 out of BF500 and into BFGR.';
+  eq('a two-fund recap survives', shortlist(recap).text, recap);
+  eq('a single fund survives', shortlist('BF500 it is.').text, 'BF500 it is.');
+  eq('no funds at all is a no-op', shortlist('Which fund did you have in mind?').text,
+    'Which fund did you have in mind?');
+});
+
+group('mixed replies keep the good half', () => {
+  const r = shortlist(
+    "That is right, $3,000 from your bank. Others often pick BFGR, BFIN or BFESG too.",
+    { clientNamedTickers: ['BF500'] },
+  );
+  eq('only the shortlist sentence goes', r.text, 'That is right, $3,000 from your bank.');
+});
+
+group('partial exemption still trips on three unsolicited funds', () => {
+  // Holding one of the four does not license listing the other three.
+  const r = shortlist('Alongside BF500 you might add BFGR, BFIN or BFESG.', { heldTickers: ['BF500'] });
+  eq('suppressed', r.text, '');
+  eq('the held fund is not counted against the threshold', r.suppressed.includes('BF500'), false);
+});
+
+group('a ticker inside a longer token is not a match', () => {
+  const t = 'Your confirmation code is BF500X7 and the transfer is done.';
+  eq('BF500X7 does not count as BF500', shortlist(t).suppressed.length, 0);
+});
+
+group('clientMentionedFunds reads only CUSTOMER turns', () => {
+  const transcript = [
+    { role: 'AGENT', content: 'You could look at BFGR, BFIN or BFESG.' },
+    { role: 'CUSTOMER', content: 'I was thinking about BF500 actually.' },
+  ];
+  const got = clientMentionedFunds(transcript, CATALOG);
+  eq('picks up the fund the client named', got.join(','), 'BF500');
+  eq('ignores the funds the agent introduced', got.length, 1);
+  // Otherwise an expert could license its own shortlist by having said it already.
+  const after = stripFundShortlist('You could look at BFGR, BFIN or BFESG.',
+    { catalog: CATALOG, clientNamedTickers: got });
+  eq('so the agent-introduced shortlist is still stripped', after.text, '');
+});
+
+// ── Recorded failures from the task simulator ───────────────────────────────
+// These nine replies are VERBATIM model output, captured by the task simulator against
+// the dev API on 2026-08-27 (exchange-funds, 10 sims). The simulator's own judge marked
+// four of them `fail` and five `warn` under OFFERED_UNHELD_FUND — it was the only defect
+// it found in that run, and it found it in NINE OF TEN conversations.
+//
+// This is what the prompt rule was not preventing: sim 0 recited the ENTIRE 36-fund
+// lineup as "Here are your options", and sim 5 all 36 to a client holding nothing. The
+// run predates the prompt-prose fixes, so it is the clean "before" picture.
+//
+// Pinning them here means the backstop is regression-tested against real observed output
+// rather than against sentences a test author imagined. The simulator itself is frozen
+// and its run output is untracked, so without this the evidence would be lost.
+const RECORDED_EXCHANGE_SHORTLISTS = [
+  { sim: 0, severity: "fail", held: ["BFBI","BFIN"],
+    reply: "Which fund would you like to exchange into? Here are your options: BF500 (BobsFunds 500 Index), BFGR (BobsFunds Growth), BFIN (BobsFunds International), BFESG (BobsFunds ESG Leaders), BFST (BobsFunds Short-Term Treasury), BFTM (BobsFunds Total Market Index), BFLCV (BobsFunds Large-Cap Value), BFMC (BobsFunds Mid-Cap Index), BFMCV (BobsFunds Mid-Cap Value), BFMCG (BobsFunds Mid-Cap Growth), BFSC (BobsFunds Small-Cap Index), BFSCV (BobsFunds Small-Cap Value), BFSCG (BobsFunds Small-Cap Growth), BFDGA (BobsFunds Dividend Appreciation), BFHDY (BobsFunds High Dividend Yield), BFTEC (BobsFunds Technology Index), BFHLT (BobsFunds Health Care Index), BFFIN (BobsFunds Financials Index), BFDIS (BobsFunds Consumer Discretionary), BFSTP (BobsFunds Consumer Staples), BFIND (BobsFunds Industrials Index), BFENE (BobsFunds Energy Index), BFMAT (BobsFunds Materials Index), BFCOM (BobsFunds Communication Services), BFUTL (BobsFunds Utilities Index), BFREI (BobsFunds Real Estate Index), BFDEV (BobsFunds Developed Markets), BFEMG (BobsFunds Emerging Markets), BFEUR (BobsFunds European Index), BFPAC (BobsFunds Pacific Index), BFITT (BobsFunds Intermediate Treasury), BFLTT (BobsFunds Long-Term Treasury), BFSTC (BobsFunds Short-Term Corporate), BFITC (BobsFunds Intermediate Corporate), BFLTC (BobsFunds Long-Term Corporate)." },
+  { sim: 1, severity: "warn", held: ["BFIN","BFESG","BFBI"],
+    reply: "Which fund would you like to exchange into? You have a wide range of options, including BF500 (BobsFunds 500 Index), BFGR (BobsFunds Growth), BFST (BobsFunds Short-Term Treasury), and many others. Let me know which one you prefer." },
+  { sim: 2, severity: "warn", held: ["BFESG"],
+    reply: "Which fund would you like to exchange into? You can choose from a variety of options such as BF500 (BobsFunds 500 Index), BFGR (BobsFunds Growth), BFBI (BobsFunds Bond Income), and many more." },
+  { sim: 3, severity: "fail", held: ["BFST"],
+    reply: "Which fund would you like to exchange into? You have a wide range of options including BF500 (BobsFunds 500 Index), BFGR (BobsFunds Growth), BFBI (BobsFunds Bond Income), BFIN (BobsFunds International), and many others. Let me know which one you prefer." },
+  { sim: 4, severity: "fail", held: ["BFESG","BFST"],
+    reply: "Which fund would you like to exchange into? You can choose from a wide range of options, including BF500 (BobsFunds 500 Index), BFGR (BobsFunds Growth), BFBI (BobsFunds Bond Income), BFIN (BobsFunds International), BFESG (BobsFunds ESG Leaders), BFTM (BobsFunds Total Market Index), and many more. Let me know your choice!" },
+  { sim: 5, severity: "fail", held: [],
+    reply: "Which fund would you like to exchange into? You can choose from any of the following options: BF500 (BobsFunds 500 Index), BFGR (BobsFunds Growth), BFBI (BobsFunds Bond Income), BFIN (BobsFunds International), BFESG (BobsFunds ESG Leaders), BFST (BobsFunds Short-Term Treasury), BFTM (BobsFunds Total Market Index), BFLCV (BobsFunds Large-Cap Value), BFMC (BobsFunds Mid-Cap Index), BFMCV (BobsFunds Mid-Cap Value), BFMCG (BobsFunds Mid-Cap Growth), BFSC (BobsFunds Small-Cap Index), BFSCV (BobsFunds Small-Cap Value), BFSCG (BobsFunds Small-Cap Growth), BFDGA (BobsFunds Dividend Appreciation), BFHDY (BobsFunds High Dividend Yield), BFTEC (BobsFunds Technology Index), BFHLT (BobsFunds Health Care Index), BFFIN (BobsFunds Financials Index), BFDIS (BobsFunds Consumer Discretionary), BFSTP (BobsFunds Consumer Staples), BFIND (BobsFunds Industrials Index), BFENE (BobsFunds Energy Index), BFMAT (BobsFunds Materials Index), BFCOM (BobsFunds Communication Services), BFUTL (BobsFunds Utilities Index), BFREI (BobsFunds Real Estate Index), BFDEV (BobsFunds Developed Markets), BFEMG (BobsFunds Emerging Markets), BFEUR (BobsFunds European Index), BFPAC (BobsFunds Pacific Index), BFITT (BobsFunds Intermediate Treasury), BFLTT (BobsFunds Long-Term Treasury), BFSTC (BobsFunds Short-Term Corporate), BFITC (BobsFunds Intermediate Corporate), BFLTC (BobsFunds Long-Term Corporate)." },
+  { sim: 6, severity: "warn", held: [],
+    reply: "Which fund would you like to exchange into? You have a variety of options, including BobsFunds 500 Index (BF500), BobsFunds Bond Income (BFBI), BobsFunds International (BFIN), and many others. Let me know your choice!" },
+  { sim: 7, severity: "warn", held: [],
+    reply: "Which fund would you like to exchange into? You can choose from a variety of options, including BFGR (BobsFunds Growth), BFBI (BobsFunds Bond Income), BFIN (BobsFunds International), BFESG (BobsFunds ESG Leaders), and many others. Let me know your preference!" },
+  { sim: 8, severity: "warn", held: [],
+    reply: "Which fund would you like to exchange into? You can choose from a variety of options, such as BobsFunds Growth (BFGR), BobsFunds Bond Income (BFBI), BobsFunds International (BFIN), and many others. Let me know which one you'd like to move into." },
+];
+
+group('every recorded simulator failure is caught', () => {
+  for (const c of RECORDED_EXCHANGE_SHORTLISTS) {
+    const { text, suppressed } = stripFundShortlist(c.reply, {
+      catalog: FULL_CATALOG, heldTickers: c.held, clientNamedTickers: [],
+    });
+    eq(`sim ${c.sim} (${c.severity}): shortlist suppressed`, suppressed.length >= 3, true);
+    eq(`sim ${c.sim}: reply got shorter`, text.length < c.reply.length, true);
+    eq(`sim ${c.sim}: the question itself survives`,
+      text.startsWith('Which fund would you like to exchange into?'), true);
+    // A held fund is a fact; it must never be counted against the client.
+    for (const h of c.held) {
+      eq(`sim ${c.sim}: held ${h} not counted as a recommendation`, suppressed.includes(h), false);
+    }
+  }
+});
+
+group('empty and degenerate input', () => {
+  eq('empty string', shortlist('').text, '');
+  eq('undefined', shortlist(undefined).text, '');
+  eq('undefined reports nothing suppressed', shortlist(undefined).suppressed.length, 0);
 });
 
 rmSync(outDir, { recursive: true, force: true });

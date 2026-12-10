@@ -2,6 +2,7 @@ import { APIGatewayProxyEventV2, APIGatewayProxyResultV2 } from 'aws-lambda';
 import { UpdateCommand, QueryCommand, BatchWriteCommand } from '@aws-sdk/lib-dynamodb';
 import { docClient } from '../shared/dynamo-client';
 import { DEFAULT_CLIENT_DATA, ALL_CLIENT_IDS } from '../shared/client-defaults';
+import { TEST_CLIENT_DATA, TEST_CLIENT_IDS } from '../shared/test-client-defaults';
 import { generateClientTransactions, TransactionRow } from '../shared/transaction-history';
 
 const RESET_KEY = 'bobs-reset-2025';
@@ -60,6 +61,60 @@ function htmlResponse(status: number, body: string): APIGatewayProxyResultV2 {
 h1{color:#0f2d5e}ul{padding-left:20px;line-height:2}
 .ok{color:#059669}.err{color:#dc2626}</style></head><body>${body}</body></html>`,
   };
+}
+
+/**
+ * Is this a NON-PRODUCTION data set? Derived from the table name, because no STAGE
+ * variable reaches the Lambdas — CDK appends a stage suffix (`bobs-clients-dev`) and
+ * leaves prod bare (`bobs-clients`).
+ *
+ * Deliberately FAIL-CLOSED: only a recognised non-prod suffix returns true, so a table
+ * name nobody anticipated is treated as production and the test fixtures are withheld.
+ * Getting this backwards would put `test-001` … `test-019` into the real clients table.
+ */
+function isNonProdData(): boolean {
+  return /-(dev|test|staging)$/.test(process.env.CLIENTS_TABLE ?? '');
+}
+
+/**
+ * Seed the harness fixtures (see shared/test-client-defaults.ts for why they must exist
+ * at all). No opt-in flag: a flag you have to remember is a flag you forget, and
+ * forgetting it reintroduces exactly the silent degradation this fixes — the 19 harnesses
+ * passing their assertions while testing the failure path. On dev they are always seeded;
+ * on prod they are never written.
+ *
+ * Only the attributes the live read projects are written (`accounts`, `holdings`,
+ * `totalBalance`, plus name/phone for prompt headers). No transactions: no harness reads
+ * them, and `generateClientTransactions` is a no-op for ids outside DEFAULT_CLIENT_DATA.
+ */
+async function seedTestClients(table: string, results: string[]): Promise<boolean> {
+  let failed = false;
+  for (const clientId of TEST_CLIENT_IDS) {
+    const t = TEST_CLIENT_DATA[clientId];
+    try {
+      await docClient.send(new UpdateCommand({
+        TableName: table,
+        Key: { clientId },
+        UpdateExpression:
+          'SET #nm = :name, phone = :phone, totalBalance = :tb, accounts = :accs, holdings = :h',
+        ExpressionAttributeNames: { '#nm': 'name' },
+        ExpressionAttributeValues: {
+          ':name': t.name, ':phone': t.phone,
+          ':tb': t.totalBalance, ':accs': t.accounts, ':h': t.holdings,
+        },
+      }));
+    } catch (err) {
+      failed = true;
+      results.push(`<li class="err">✗ ${clientId} — ${String(err)}</li>`);
+    }
+  }
+  if (!failed) {
+    results.push(
+      `<li class="ok">✓ ${TEST_CLIENT_IDS.length} test-harness clients ` +
+      `(${TEST_CLIENT_IDS[0]}…${TEST_CLIENT_IDS[TEST_CLIENT_IDS.length - 1]}) seeded</li>`,
+    );
+  }
+  return failed;
 }
 
 export const handler = async (
@@ -137,6 +192,13 @@ export const handler = async (
     }
   }
 
+  const seededTestClients = isNonProdData();
+  if (seededTestClients) {
+    if (await seedTestClients(table, results)) errorOccurred = true;
+  } else {
+    results.push('<li>— test-harness clients skipped: this is the production data set</li>');
+  }
+
   const now = new Date().toLocaleString('en-US', { timeZone: 'America/New_York', dateStyle: 'medium', timeStyle: 'short' });
   const status = errorOccurred ? 500 : 200;
   const heading = errorOccurred ? 'Reset completed with errors' : 'All client data reset successfully';
@@ -144,6 +206,9 @@ export const handler = async (
   return htmlResponse(status, `
     <h1>${heading}</h1>
     <p>All 4 demo clients have been restored to their default values (profile, holdings, transactions, beneficiaries, auto-invest, RMD). Recent agent-chat memory was also cleared; saved transcripts remain available in the Transcript Review log.</p>
+    <p>${seededTestClients
+      ? `The ${TEST_CLIENT_IDS.length} <code>test-0NN</code> clients used by the live conversation harnesses in <code>lambda/tests</code> were seeded as well. Without them every harness runs against the "could not read your accounts" path instead of the real one.`
+      : 'This is the production data set, so the <code>test-0NN</code> harness clients were <strong>not</strong> written.'}</p>
     <p><strong>Reset at:</strong> ${now} ET</p>
     <ul>${results.join('')}</ul>
   `);
